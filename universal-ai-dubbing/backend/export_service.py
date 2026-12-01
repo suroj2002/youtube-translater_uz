@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -23,6 +24,13 @@ from media_service import (
 )
 
 _export_jobs: dict[str, dict] = {}
+
+
+def _move_into_place(src: Path, dst: Path) -> None:
+    """Move a finished file across filesystems (tmp -> volume) via staging copy + atomic rename."""
+    staging = dst.with_name(dst.name + ".part")
+    shutil.copyfile(src, staging)
+    staging.replace(dst)
 
 
 def get_exports_dir() -> Path:
@@ -318,7 +326,7 @@ async def _run_export_task(export_id: str, job: dict, voice: str, fmt: str) -> N
                 out_file = exports_dir / f"{media_id}_{voice}_full.mp3"
                 tmp_out = work_dir / "out.mp3"
                 await asyncio.to_thread(_export_full_mp3, aligned_wav, tmp_out)
-                tmp_out.replace(out_file)
+                _move_into_place(tmp_out, out_file)
             else:
                 source_url = (job.get("source_url") or "").strip()
                 if not source_url:
@@ -334,7 +342,7 @@ async def _run_export_task(export_id: str, job: dict, voice: str, fmt: str) -> N
                 out_file = exports_dir / f"{media_id}_{voice}_dubbed.mp4"
                 tmp_out = work_dir / "out.mp4"
                 await asyncio.to_thread(_mux_dubbed_mp4, raw_video, aligned_wav, tmp_out, 0.12)
-                tmp_out.replace(out_file)
+                _move_into_place(tmp_out, out_file)
 
         state["status"] = "done"
         state["progress"] = 100

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -509,7 +510,10 @@ def _assemble_and_master_chunk(
         raise RuntimeError(f"Audio mastering xatosi: {err}")
 
     final_mp3.parent.mkdir(parents=True, exist_ok=True)
-    tmp_master.replace(final_mp3)
+    # shutil.move works across filesystems (tmp -> Railway volume); copy to a temp name then atomically rename
+    staging = final_mp3.with_name(final_mp3.name + ".part")
+    shutil.copyfile(tmp_master, staging)
+    staging.replace(final_mp3)
 
 
 def _transcript_cache_path(chunks_dir: Path, media_id: str, chunk_index: int) -> Path:
