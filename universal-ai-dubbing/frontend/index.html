@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#ff2442" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>YouTube UZ — AI Tarjimon</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Full-Screen YouTube Top Bar -->
+  <header class="yt-header">
+    <button id="homeLogoBtn" class="yt-brand" type="button" title="Bosh sahifa">
+      <span class="yt-logo-badge">▶</span>
+      <span class="yt-brand-name">YouTube</span>
+      <span class="yt-brand-tag">UZ AI</span>
+    </button>
+
+    <form id="searchForm" class="search-form">
+      <input
+        id="searchInput"
+        class="search-input"
+        type="text"
+        placeholder="YouTube'dan qidiring yoki video linkini tashlang..."
+        autocomplete="off"
+      />
+      <button id="pasteLinkBtn" class="search-paste-btn" type="button">Qo'yish</button>
+      <button class="search-submit-btn" type="submit">🔍 Qidirish</button>
+    </form>
+
+    <div class="header-actions">
+      <button id="installBtn" class="nav-pill-btn hidden" type="button">📲 O'rnatish</button>
+      <button id="openUploadBtn" class="nav-pill-btn" type="button">📁 Fayl</button>
+      <button id="openHistoryBtn" class="nav-pill-btn" type="button">🕘 Tarix</button>
+      <button id="openSettingsBtn" class="nav-pill-btn" type="button">⚙️ <span id="quotaShortLabel">Kirish</span></button>
+    </div>
+  </header>
+
+  <!-- Bright Category Chips Ribbon -->
+  <nav id="chipsBar" class="chips-bar" aria-label="Mavzular">
+    <button class="chip active" data-query="trending technology AI 2026" type="button">🔥 Ommabop</button>
+    <button class="chip" data-query="Artificial Intelligence tutorial course" type="button">🤖 Sun'iy Intellekt</button>
+    <button class="chip" data-query="Programming full course web development" type="button">💻 Dasturlash</button>
+    <button class="chip" data-query="Online business startups how to make money" type="button">💼 Biznes</button>
+    <button class="chip" data-query="Learn English podcast conversation" type="button">🎓 Ingliz tili</button>
+    <button class="chip" data-query="Science documentary BBC National Geographic" type="button">🌍 Ilm-fan</button>
+  </nav>
+
+  <!-- Floating Alert Toast -->
+  <div id="toastBox" class="toast-banner hidden"></div>
+
+  <!-- VIEW 1: Full-Screen YouTube Home / Search Grid -->
+  <main id="feedView" class="feed-container">
+    <div id="feedStatus" style="font-size:14px; font-weight:700; color:#64748b; margin-bottom:12px;"></div>
+    <div id="feedGrid" class="feed-grid"></div>
+  </main>
+
+  <!-- VIEW 2: Full-Screen YouTube Watch Stage + Sidebar -->
+  <section id="watchView" class="watch-layout hidden">
+    <div class="stage-column">
+      <div class="video-frame-wrap">
+        <div id="ytPlayerMount"></div>
+        <!-- Audio-only stage (used only for local audio uploads or Screen-Off Podcast mode) -->
+        <div id="audioOnlyStage" class="audio-only-stage hidden">
+          <div style="font-size:48px;">🎧</div>
+          <div id="audioStageTitle" style="font-size:18px; font-weight:800;">Fon dublyaj rejimi</div>
+          <div id="audioStageStatus" style="font-size:13px; opacity:0.9;">Ekran o'chiq holatda uzluksiz ishlaydi</div>
+          <button id="audioStagePlayBtn" class="quick-dub-cta" type="button" style="background:#0f172a;">⏸ Pauza</button>
+        </div>
+        <div id="subtitleOverlay" class="video-subtitle-overlay hidden"></div>
+      </div>
+
+      <div class="watch-info-bar">
+        <div style="flex:1; min-width:220px;">
+          <h1 id="watchTitle" class="watch-video-title">Video tanlanmagan</h1>
+          <div id="watchSubMeta" style="font-size:13px; color:#64748b; margin-top:4px;"></div>
+        </div>
+        <div id="inlineDubBadge" class="stat-pill" style="color:#4f46e5;">🇺🇿 Tarjima: Yoqilgan</div>
+      </div>
+
+      <!-- Video Stats, Description & YouTube Comments -->
+      <div id="videoDetailsCard" class="details-card hidden">
+        <div id="videoStatsRow" class="stats-pills"></div>
+        <div id="videoDescBox" class="desc-box hidden"></div>
+        <h3 style="margin:4px 0 0; font-size:15px; font-weight:800;">💬 Izohlar (YouTube Comments)</h3>
+        <div id="commentsList" style="display:flex; flex-direction:column; gap:12px;"></div>
+      </div>
+    </div>
+
+    <aside class="sidebar-column">
+      <h3 class="sidebar-heading">Tavsiya etilgan videolar</h3>
+      <div id="relatedList" style="display:flex; flex-direction:column; gap:10px;"></div>
+    </aside>
+  </section>
+
+  <!-- Corner Floating Button (Minimal, Non-Intrusive) -->
+  <button id="cornerFab" class="corner-fab" type="button">
+    <span id="fabDot" class="fab-dot live"></span>
+    <span id="fabLabel">🇺🇿 Tarjima</span>
+  </button>
+
+  <!-- Minimal Corner Settings Drawer (NO duplicate Play/Pause clutter — video itself controls playback!) -->
+  <aside id="cornerDrawer" class="corner-drawer hidden" aria-label="O'zbekcha tarjima sozlamalari">
+    <div class="drawer-header">
+      <span class="drawer-title">🇺🇿 O'zbekcha Tarjima</span>
+      <button id="closeDrawerBtn" class="close-btn" type="button" title="Yashirish">✕</button>
+    </div>
+
+    <!-- Simple ON / OFF Toggle -->
+    <button id="translateSwitchBtn" class="dub-toggle-btn active" type="button">
+      ✅ O'zbekcha tarjima: YOQILGAN
+    </button>
+
+    <!-- Female / Male Voice -->
+    <div class="seg-row">
+      <button class="seg-btn voice-btn active" data-voice="madina" type="button">👩 Ayol (Madina)</button>
+      <button class="seg-btn voice-btn" data-voice="sardor" type="button">👨 Erkak (Sardor)</button>
+    </div>
+
+    <!-- Video vs Screen-Off Background Mode -->
+    <div class="seg-row">
+      <button id="modeVideoBtn" class="seg-btn active" type="button">🎬 Video bilan</button>
+      <button id="modePodcastBtn" class="seg-btn" type="button">🎧 Fon (Ekran o'chiq)</button>
+    </div>
+
+    <div class="mini-status">
+      <span id="dubStatusLabel">Video yoqilganda avtomatik tarjima qiladi</span>
+      <span id="chunkCounterLabel"></span>
+    </div>
+
+    <div class="slider-line">
+      <span>Asl video ovozi:</span>
+      <input id="origVolSlider" type="range" min="0" max="40" step="1" value="10" />
+      <span id="origVolLabel">10%</span>
+    </div>
+
+    <!-- Download with Uzbek Dubbing -->
+    <div class="export-box">
+      <div style="font-size:12px; font-weight:800; color:#475569;">Tarjimasi bilan yuklab olish:</div>
+      <div class="export-grid">
+        <button id="exportMp4Btn" class="export-btn video" type="button">🎬 Video (MP4)</button>
+        <button id="exportMp3Btn" class="export-btn" type="button">🎵 Audio (MP3)</button>
+      </div>
+      <div id="exportProgressWrap" class="hidden">
+        <div class="progress-bar"><div id="exportProgressFill" class="progress-fill"></div></div>
+        <div id="exportProgressText" style="font-size:11.5px; color:#4f46e5; font-weight:700; margin-top:4px;"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MODAL 1: Auth & Server Settings -->
+  <div id="authModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="drawer-header" style="margin-bottom:10px;">
+        <span class="drawer-title">⚙️ Kirish va Server Sozlamalari</span>
+        <button id="closeAuthModalBtn" class="close-btn" type="button">✕</button>
+      </div>
+      <form id="authForm">
+        <div class="field">
+          <label for="serverUrlInput">Server URL</label>
+          <input id="serverUrlInput" class="input" type="url" required />
+        </div>
+        <div class="field">
+          <label for="accessKeyInput">Access Key (Kirish kaliti)</label>
+          <input id="accessKeyInput" class="input" type="text" placeholder="ADMIN-2026" required />
+        </div>
+        <button id="authSubmitBtn" class="dub-toggle-btn" type="submit">Tasdiqlash va Kirish</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 2: Local File Upload -->
+  <div id="uploadModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="drawer-header" style="margin-bottom:12px;">
+        <span class="drawer-title">📁 Lokal video yoki audio yuklash</span>
+        <button id="closeUploadModalBtn" class="close-btn" type="button">✕</button>
+      </div>
+      <input
+        id="fileInput"
+        type="file"
+        accept=".mp4,.mov,.mkv,.webm,.mp3,.m4a,.wav,.ogg,video/*,audio/*"
+        class="hidden"
+      />
+      <div id="dropzone" class="dropzone">
+        <div style="font-size:32px; margin-bottom:6px;">📂</div>
+        <div id="selectedFileLabel" style="font-weight:700;">Video yoki audio faylni tanlang</div>
+        <div style="font-size:12px; color:#64748b; margin-top:4px;">.mp4, .mov, .mkv, .webm, .mp3, .m4a, .wav, .ogg</div>
+      </div>
+      <div id="uploadProgressWrap" class="hidden" style="margin-bottom:12px;">
+        <div class="progress-bar"><div id="uploadProgressFill" class="progress-fill"></div></div>
+        <div id="uploadProgressLabel" style="font-size:12px; color:#4f46e5; font-weight:700; margin-top:4px;">0%</div>
+      </div>
+      <button id="startUploadBtn" class="dub-toggle-btn" type="button">⬆️ Yuklash va Tarjima qilish</button>
+    </div>
+  </div>
+
+  <!-- MODAL 3: History -->
+  <div id="historyModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="drawer-header" style="margin-bottom:12px;">
+        <span class="drawer-title">🕘 Ko'rilgan va tarjima qilingan videolar</span>
+        <button id="closeHistoryModalBtn" class="close-btn" type="button">✕</button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+    </div>
+  </div>
+
+  <audio id="bgAudio" preload="auto" playsinline></audio>
+  <audio id="prefetchAudio" preload="auto" muted class="hidden"></audio>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

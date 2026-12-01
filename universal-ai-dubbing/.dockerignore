@@ -1,0 +1,10 @@
+backend/venv/
+backend/.env
+backend/*.db
+backend/*.db-wal
+backend/*.db-shm
+backend/storage/
+mobile-apk/
+__pycache__/
+*.pyc
+.git/

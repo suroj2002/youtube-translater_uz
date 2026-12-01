@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-dotenv
+python-multipart
+yt-dlp
+youtube-transcript-api
+groq
+google-genai
+edge-tts
+pydub
+httpx
+aiofiles
