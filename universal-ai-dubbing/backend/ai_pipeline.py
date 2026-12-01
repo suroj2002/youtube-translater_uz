@@ -210,6 +210,33 @@ def transcribe_chunk_groq(slice_path: Path, chunk_duration: float) -> tuple[str,
     return detected_lang, merged
 
 
+def _translate_raw_with_groq(user_prompt: str) -> str:
+    """Fallback translation via Groq chat model; returns JSON text with a top-level 't' array."""
+    groq_key = _get_setting("GROQ_API_KEY")
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY yo'q")
+    model = _get_setting("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+    client = Groq(api_key=groq_key, timeout=40.0)
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": DUBBING_SYSTEM_PROMPT
+                + ' Javobni FAQAT JSON obyekt sifatida qaytar: {"t":[[id,"uz"],...]}.',
+            },
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.25,
+        max_tokens=1600,
+        response_format={"type": "json_object"},
+    )
+    txt = (resp.choices[0].message.content or "").strip()
+    if not txt:
+        raise RuntimeError("Groq bo'sh javob qaytardi")
+    return txt
+
+
 def translate_segments_gemini(
     segments: list[dict],
     title: str,
@@ -292,11 +319,15 @@ def translate_segments_gemini(
                 last_err = f"{model_name}: {exc}"
 
     if not raw_text:
-        raise RuntimeError(f"Gemini tarjima vaqtincha band: {last_err}")
+        # Gemini is overloaded (503/429) -> fall back to Groq LLM using the same API key already configured
+        try:
+            raw_text = _translate_raw_with_groq(user_prompt)
+        except Exception as exc:
+            raise RuntimeError(f"Gemini band ({last_err}); Groq zaxira ham xato berdi: {exc}") from exc
 
     data = json.loads(raw_text)
     if isinstance(data, dict):
-        for key in ("translations", "segments", "items", "data"):
+        for key in ("t", "translations", "segments", "items", "data"):
             if isinstance(data.get(key), list):
                 data = data[key]
                 break
