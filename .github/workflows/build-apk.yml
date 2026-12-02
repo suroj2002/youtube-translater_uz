@@ -29,17 +29,18 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
+      - name: Generate Release Keystore & Build Signed Release APK
         working-directory: universal-ai-dubbing/mobile-apk/android-app
         run: |
-          gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/YouTube-UZ-AI-v3.apk
+          keytool -genkeypair -v -keystore app/release-key.jks -alias youtubeuz -keyalg RSA -keysize 2048 -validity 10000 -storepass uztarjimon2026 -keypass uztarjimon2026 -dname "CN=YouTube UZ AI, OU=Mobile, O=Suroj, L=Tashkent, ST=Tashkent, C=UZ"
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/YouTube-UZ-AI-v3.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: YouTube-UZ-AI-v3-APK
-          path: universal-ai-dubbing/mobile-apk/android-app/app/build/outputs/apk/debug/YouTube-UZ-AI-v3.apk
+          path: universal-ai-dubbing/mobile-apk/android-app/app/build/outputs/apk/YouTube-UZ-AI-v3.apk
 
       - name: Update v3.0-latest tag
         run: |
@@ -52,7 +53,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v3.0-latest
-          name: "YouTube UZ AI v3 — Tayyor Android APK"
-          body: "Telefon uchun tayyor YouTube UZ AI v3 ilovasi (24/7 Railway serverga avto-ulangan)."
-          files: universal-ai-dubbing/mobile-apk/android-app/app/build/outputs/apk/debug/YouTube-UZ-AI-v3.apk
+          name: "YouTube UZ AI v3 — Tayyor Android APK (Release)"
+          body: "Telefon uchun rasmiy imzolangan Release APK (24/7 Railway serverga avto-ulangan)."
+          files: universal-ai-dubbing/mobile-apk/android-app/app/build/outputs/apk/YouTube-UZ-AI-v3.apk
           prerelease: false
