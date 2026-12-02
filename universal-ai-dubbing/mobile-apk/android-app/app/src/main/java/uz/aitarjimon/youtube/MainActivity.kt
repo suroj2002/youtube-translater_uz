@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -39,6 +40,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -68,36 +73,45 @@ class MainActivity : AppCompatActivity() {
         val chunks: List<ChunkMeta>
     )
 
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var tabYoutubeBtn: Button
+    private lateinit var tabSettingsBtn: Button
+    private lateinit var topStatusPill: TextView
+
+    private lateinit var contentFrame: FrameLayout
     private lateinit var webView: WebView
-    private lateinit var fabBtn: Button
-    private lateinit var drawerCard: ScrollView
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var fullscreenContainer: FrameLayout
+
     private lateinit var toggleBtn: Button
     private lateinit var madinaBtn: Button
     private lateinit var sardorBtn: Button
     private lateinit var statusTv: TextView
-    private lateinit var subtitleTv: TextView
     private lateinit var serverInput: EditText
     private lateinit var keyInput: EditText
+
+    private var customVideoView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val ioPool = Executors.newCachedThreadPool()
     private var sensorScript: String = ""
 
-    // User preferences (pre-configured with live 24/7 Railway server!)
     private var serverUrl: String = DEFAULT_SERVER_URL
     private var accessKey: String = DEFAULT_ACCESS_KEY
     private var deviceId: String = ""
     private var voice: String = "madina"
     private var translateEnabled: Boolean = true
     private var origVolPercent: Int = 10
+    private var currentMenu: String = "youtube" // "youtube" | "settings"
 
-    // Per-video strict session state (prevents cross-video audio bleed)
     private val sessionGen = AtomicInteger(0)
     @Volatile private var activeVideoId: String = ""
     @Volatile private var activeMedia: MediaJob? = null
     @Volatile private var videoAlreadyUzbek: Boolean = false
     @Volatile private var currentChunkIdx: Int = -1
-    @Volatile private var currentSubs: List<SubSeg> = emptyList()
     @Volatile private var initializingMedia: Boolean = false
     @Volatile private var loadingChunk: Boolean = false
     @Volatile private var prefetchedNextIdx: Int = -1
@@ -105,10 +119,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var isActivityVisible: Boolean = true
     private val chunkCache = ConcurrentHashMap<String, ChunkResult>()
 
-    private val subtitleTicker = object : Runnable {
+    private val prefetchTicker = object : Runnable {
         override fun run() {
-            updateLiveSubtitleAndPrefetch()
-            uiHandler.postDelayed(this, 250L)
+            maybeLazyPrefetchNext()
+            uiHandler.postDelayed(this, 1000L)
         }
     }
 
@@ -120,22 +134,32 @@ class MainActivity : AppCompatActivity() {
 
         sensorScript = assets.open("yt_uz_overlay.js").bufferedReader().use { it.readText() }
 
-        val root = FrameLayout(this)
-        webView = WebView(this)
-        root.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+
+        // Handle status bar, bottom gesture bar, and display cutouts cleanly on Android 8..15+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, rootContainer).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-        )
+            if (customVideoView == null) {
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            } else {
+                v.setPadding(0, 0, 0, 0)
+            }
+            insets
+        }
 
-        buildNativeOverlayUi(root)
-        setContentView(root)
-
+        buildTwoMenuLayout()
+        setContentView(rootContainer)
         configureWebView()
 
-        // Seamless chunk auto-advance (works even when screen is completely OFF!)
         DubAudioHolder.onTrackEnded = {
             val myGen = sessionGen.get()
             val media = activeMedia
@@ -145,8 +169,7 @@ class MainActivity : AppCompatActivity() {
                     loadAndPlayChunk(media, next, 0.0, myGen)
                 } else {
                     uiHandler.post {
-                        statusTv.text = "✅ Video tarjimasi yakunlandi"
-                        subtitleTv.visibility = View.GONE
+                        updateStatusTexts("✅ Yakunlandi", "✅ Video tarjimasi yakunlandi")
                         stopForegroundService()
                     }
                 }
@@ -155,8 +178,10 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (drawerCard.visibility == View.VISIBLE) {
-                    drawerCard.visibility = View.GONE
+                if (customVideoView != null) {
+                    customViewCallback?.onCustomViewHidden()
+                } else if (currentMenu == "settings") {
+                    switchMenu("youtube")
                 } else if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
@@ -165,7 +190,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        uiHandler.post(subtitleTicker)
+        uiHandler.post(prefetchTicker)
 
         val sharedUrl = extractSharedUrl(intent)
         webView.loadUrl(sharedUrl ?: "https://m.youtube.com")
@@ -174,7 +199,6 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isActivityVisible = true
-        // Re-align video picture to current dubbing timestamp when unlocking the screen
         val media = activeMedia
         val idx = currentChunkIdx
         if (translateEnabled && media != null && idx in media.chunks.indices && DubAudioHolder.isPlaying()) {
@@ -185,7 +209,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        // Mark screen-off/backgrounded BEFORE WebView fires automatic background pause!
         isActivityVisible = false
         super.onStop()
     }
@@ -200,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         val sharedUrl = extractSharedUrl(intent)
         if (sharedUrl != null) {
+            switchMenu("youtube")
             webView.loadUrl(sharedUrl)
         }
     }
@@ -246,6 +270,10 @@ class MainActivity : AppCompatActivity() {
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.databaseEnabled = true
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+        s.builtInZoomControls = false
+        s.displayZoomControls = false
         s.mediaPlaybackRequiresUserGesture = false
         s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         s.userAgentString =
@@ -256,7 +284,55 @@ class MainActivity : AppCompatActivity() {
         cm.setAcceptThirdPartyCookies(webView, true)
 
         webView.addJavascriptInterface(JsSensorBridge(), "AndroidBridge")
-        webView.webChromeClient = WebChromeClient()
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                if (customVideoView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customVideoView = view
+                customViewCallback = callback
+                mainColumn.visibility = View.GONE
+                fullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                fullscreenContainer.visibility = View.VISIBLE
+                rootContainer.setBackgroundColor(Color.BLACK)
+                rootContainer.setPadding(0, 0, 0, 0)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                WindowInsetsControllerCompat(window, rootContainer).let { ctrl ->
+                    ctrl.hide(WindowInsetsCompat.Type.systemBars())
+                    ctrl.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
+
+            override fun onHideCustomView() {
+                val view = customVideoView ?: return
+                fullscreenContainer.removeView(view)
+                fullscreenContainer.visibility = View.GONE
+                customVideoView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+                mainColumn.visibility = View.VISIBLE
+                rootContainer.setBackgroundColor(Color.WHITE)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                WindowInsetsControllerCompat(window, rootContainer).let { ctrl ->
+                    ctrl.show(WindowInsetsCompat.Type.systemBars())
+                    ctrl.isAppearanceLightStatusBars = true
+                    ctrl.isAppearanceLightNavigationBars = true
+                }
+                ViewCompat.requestApplyInsets(rootContainer)
+            }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
@@ -290,7 +366,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Native Corner Button, Subtitle Pill & Minimal Control Card ---
+    // --- UI Helpers ---
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
@@ -307,112 +383,168 @@ class MainActivity : AppCompatActivity() {
             cornerRadius = dp(radiusDp).toFloat()
         }
 
-    private fun buildNativeOverlayUi(root: FrameLayout) {
-        // 1. Live Uzbek Subtitle Overlay
-        subtitleTv = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = roundedBg(Color.parseColor("#D90F172A"), 12)
-            visibility = View.GONE
-        }
-        root.addView(
-            subtitleTv,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                topMargin = dp(170)
-                leftMargin = dp(16)
-                rightMargin = dp(16)
-            }
-        )
-
-        // 2. Floating Corner Button
-        fabBtn = Button(this).apply {
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-            elevation = dp(8).toFloat()
-            setOnClickListener {
-                drawerCard.visibility = if (drawerCard.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-        }
-        root.addView(
-            fabBtn,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(44),
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                rightMargin = dp(14)
-                bottomMargin = dp(64)
-            }
-        )
-
-        // 3. Minimal Expandable Corner Drawer (Single Play/Pause stays on YouTube video itself!)
-        drawerCard = ScrollView(this).apply {
-            background = roundedBg(Color.WHITE, 20, Color.parseColor("#E2E8F0"))
-            elevation = dp(14).toFloat()
-            visibility = View.GONE
-        }
-
-        val box = LinearLayout(this).apply {
+    private fun buildTwoMenuLayout() {
+        mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(16))
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
         }
 
-        // Header row
-        val header = LinearLayout(this).apply {
+        // 1. Slim Non-Intrusive Top Bar (YouTube | Live Status | Sozlamalar)
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            elevation = dp(3).toFloat()
         }
-        val titleTv = TextView(this).apply {
-            text = "🇺🇿 O'zbekcha AI Tarjima"
-            setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val closeBtn = Button(this).apply {
-            text = "✕"
-            isAllCaps = false
-            setTextColor(Color.parseColor("#0F172A"))
-            background = roundedBg(Color.parseColor("#F1F5F9"), 99)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
-            setPadding(0, 0, 0, 0)
-            setOnClickListener { drawerCard.visibility = View.GONE }
-        }
-        header.addView(titleTv)
-        header.addView(closeBtn)
-        box.addView(header)
 
-        // ON / OFF Switch
+        tabYoutubeBtn = Button(this).apply {
+            text = "▶ YouTube"
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            setOnClickListener {
+                if (currentMenu == "youtube" && webView.url?.contains("/watch") == true) {
+                    webView.loadUrl("https://m.youtube.com")
+                } else {
+                    switchMenu("youtube")
+                }
+            }
+        }
+
+        topStatusPill = TextView(this).apply {
+            text = if (translateEnabled) "🇺🇿 ON" else "⚪ OFF"
+            setTextColor(Color.parseColor("#4F46E5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply {
+                leftMargin = dp(6)
+                rightMargin = dp(6)
+            }
+            setOnClickListener { switchMenu(if (currentMenu == "youtube") "settings" else "youtube") }
+        }
+
+        tabSettingsBtn = Button(this).apply {
+            text = "⚙️ Sozlamalar"
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+            setOnClickListener {
+                switchMenu(if (currentMenu == "settings") "youtube" else "settings")
+            }
+        }
+
+        topBar.addView(tabYoutubeBtn)
+        topBar.addView(topStatusPill)
+        topBar.addView(tabSettingsBtn)
+
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#E2E8F0"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        }
+
+        mainColumn.addView(
+            topBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        mainColumn.addView(divider)
+
+        // 2. Content Frame holding View 1 (YouTube) & View 2 (Settings Menu)
+        contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        webView = WebView(this)
+        contentFrame.addView(
+            webView,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        settingsScroll = buildSettingsMenuView()
+        settingsScroll.visibility = View.GONE
+        contentFrame.addView(
+            settingsScroll,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        mainColumn.addView(contentFrame)
+        rootContainer.addView(
+            mainColumn,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        // 3. Dedicated Fullscreen Video Container (Completely hides Top Bar!)
+        fullscreenContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        rootContainer.addView(
+            fullscreenContainer,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        refreshUiControls()
+        switchMenu("youtube")
+    }
+
+    private fun buildSettingsMenuView(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#F4F7FB"))
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(28))
+        }
+
+        // Main Card: Dubbing Controls
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.WHITE, 18, Color.parseColor("#E2E8F0"))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        val h1 = TextView(this).apply {
+            text = "🇺🇿 O'zbekcha Tarjima Sozlamalari"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val sub = TextView(this).apply {
+            text = "Tarjimani yoqib, ovozni tanlang va YouTube tugmasini bosing — istalgan video avtomatik tarjima qilinadi."
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        }
+        card.addView(h1)
+        card.addView(sub)
+
         toggleBtn = Button(this).apply {
             isAllCaps = false
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
-                topMargin = dp(10)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                topMargin = dp(14)
             }
             setOnClickListener {
                 translateEnabled = !translateEnabled
                 savePrefs()
-                refreshOverlayButtons()
+                refreshUiControls()
                 if (!translateEnabled) {
                     DubAudioHolder.stop()
                     stopForegroundService()
-                    subtitleTv.visibility = View.GONE
                     controlWebVideo("volume", "1.0")
-                    statusTv.text = "Tarjima o'chirildi (asl ovoz)"
+                    updateStatusTexts("⚪ OFF", "Tarjima o'chirildi (asl ovoz)")
                 } else if (activeVideoId.isNotEmpty() && !videoAlreadyUzbek) {
-                    statusTv.text = "Video yoqilganda avtomatik tarjima qiladi"
+                    updateStatusTexts("🇺🇿 ON", "Video yoqilganda avtomatik tarjima qiladi")
                     webView.evaluateJavascript(
                         "(function(){var v=document.querySelector('video');if(v&&!v.paused)AndroidBridge.onVideoEvent('play','$activeVideoId',v.currentTime||0,v.playbackRate||1,false);})();",
                         null
@@ -420,22 +552,32 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        box.addView(toggleBtn)
+        card.addView(toggleBtn)
 
-        // Female / Male Voice Row
+        val voiceLbl = TextView(this).apply {
+            text = "Dublyaj ovozi:"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(14)
+            }
+        }
+        card.addView(voiceLbl)
+
         val voiceRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
-                topMargin = dp(8)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
+                topMargin = dp(6)
             }
         }
         madinaBtn = Button(this).apply {
             text = "👩 Ayol (Madina)"
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                rightMargin = dp(4)
+                rightMargin = dp(5)
             }
             setOnClickListener { selectVoice("madina") }
         }
@@ -443,28 +585,27 @@ class MainActivity : AppCompatActivity() {
             text = "👨 Erkak (Sardor)"
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                leftMargin = dp(4)
+                leftMargin = dp(5)
             }
             setOnClickListener { selectVoice("sardor") }
         }
         voiceRow.addView(madinaBtn)
         voiceRow.addView(sardorBtn)
-        box.addView(voiceRow)
+        card.addView(voiceRow)
 
-        // Original Video Volume Slider
         val volRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(10)
+                topMargin = dp(14)
             }
         }
         val volLbl = TextView(this).apply {
-            text = "Asl ovoz: $origVolPercent%"
+            text = "Asl video ovozi: $origVolPercent%"
             setTextColor(Color.parseColor("#475569"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
         }
         val seek = SeekBar(this).apply {
@@ -474,7 +615,7 @@ class MainActivity : AppCompatActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     origVolPercent = p
-                    volLbl.text = "Asl ovoz: $p%"
+                    volLbl.text = "Asl video ovozi: $p%"
                     if (translateEnabled && !videoAlreadyUzbek && DubAudioHolder.isPlaying()) {
                         controlWebVideo("volume", (p / 100.0).toString())
                     }
@@ -485,24 +626,54 @@ class MainActivity : AppCompatActivity() {
         }
         volRow.addView(volLbl)
         volRow.addView(seek)
-        box.addView(volRow)
+        card.addView(volRow)
 
-        // Status Line
         statusTv = TextView(this).apply {
             text = "Video yoqilganda avtomatik tarjima qiladi"
             setTextColor(Color.parseColor("#4F46E5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
+                topMargin = dp(12)
             }
         }
-        box.addView(statusTv)
+        card.addView(statusTv)
 
-        // MP4 / MP3 Download Row
+        val goYtBtn = Button(this).apply {
+            text = "▶ YouTube'ga o'tish va ko'rish"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            background = gradientBg(Color.parseColor("#FF2442"), Color.parseColor("#FF6B2B"), 12)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                topMargin = dp(14)
+            }
+            setOnClickListener { switchMenu("youtube") }
+        }
+        card.addView(goYtBtn)
+        wrap.addView(card)
+
+        // Second Card: Export & Server Settings
+        val dlCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.WHITE, 18, Color.parseColor("#E2E8F0"))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            }
+        }
+        val dlTitle = TextView(this).apply {
+            text = "⬇️ Ochilgan videoni tarjimasi bilan yuklash"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        dlCard.addView(dlTitle)
+
         val dlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply {
                 topMargin = dp(10)
             }
         }
@@ -511,10 +682,9 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             background = gradientBg(Color.parseColor("#7C3AED"), Color.parseColor("#EC4899"), 11)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                rightMargin = dp(4)
+                rightMargin = dp(5)
             }
             setOnClickListener { startExportDownload("mp4") }
         }
@@ -523,99 +693,100 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.parseColor("#0F172A"))
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             background = roundedBg(Color.parseColor("#F1F5F9"), 11, Color.parseColor("#CBD5E1"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                leftMargin = dp(4)
+                leftMargin = dp(5)
             }
             setOnClickListener { startExportDownload("mp3") }
         }
         dlRow.addView(dlMp4Btn)
         dlRow.addView(dlMp3Btn)
-        box.addView(dlRow)
+        dlCard.addView(dlRow)
 
-        // Collapsible Server Settings
-        val settingsToggle = TextView(this).apply {
-            text = "⚙️ Server va Kalit sozlamalari ▾"
-            setTextColor(Color.parseColor("#64748B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        val srvTitle = TextView(this).apply {
+            text = "Server va Kirish kaliti"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(10), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(16)
+            }
         }
-        val settingsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        settingsToggle.setOnClickListener {
-            settingsBox.visibility = if (settingsBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-
         serverInput = EditText(this).apply {
             setText(serverUrl)
             hint = DEFAULT_SERVER_URL
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#0F172A"))
             background = roundedBg(Color.parseColor("#F8FAFC"), 10, Color.parseColor("#CBD5E1"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
         }
         keyInput = EditText(this).apply {
             setText(accessKey)
             hint = DEFAULT_ACCESS_KEY
             inputType = InputType.TYPE_CLASS_TEXT
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#0F172A"))
             background = roundedBg(Color.parseColor("#F8FAFC"), 10, Color.parseColor("#CBD5E1"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(8)
             }
         }
         val saveCfgBtn = Button(this).apply {
-            text = "Saqlash"
+            text = "Sozlamalarni saqlash"
             isAllCaps = false
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-            background = gradientBg(Color.parseColor("#4F46E5"), Color.parseColor("#06B6D4"), 10)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply {
-                topMargin = dp(6)
+            background = gradientBg(Color.parseColor("#4F46E5"), Color.parseColor("#06B6D4"), 11)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply {
+                topMargin = dp(8)
             }
             setOnClickListener {
                 serverUrl = serverInput.text.toString().trim().trimEnd('/').ifBlank { DEFAULT_SERVER_URL }
                 accessKey = keyInput.text.toString().trim().ifBlank { DEFAULT_ACCESS_KEY }
                 savePrefs()
                 Toast.makeText(this@MainActivity, "Saqlandi ✅", Toast.LENGTH_SHORT).show()
-                settingsBox.visibility = View.GONE
             }
         }
-        settingsBox.addView(serverInput)
-        settingsBox.addView(keyInput)
-        settingsBox.addView(saveCfgBtn)
 
-        box.addView(settingsToggle)
-        box.addView(settingsBox)
-        drawerCard.addView(box)
+        dlCard.addView(srvTitle)
+        dlCard.addView(serverInput)
+        dlCard.addView(keyInput)
+        dlCard.addView(saveCfgBtn)
+        wrap.addView(dlCard)
 
-        root.addView(
-            drawerCard,
-            FrameLayout.LayoutParams(
-                dp(310),
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                rightMargin = dp(14)
-                bottomMargin = dp(116)
-            }
-        )
+        scroll.addView(wrap)
+        return scroll
+    }
 
-        refreshOverlayButtons()
+    private fun switchMenu(menu: String) {
+        currentMenu = menu
+        if (menu == "settings") {
+            webView.visibility = View.GONE
+            settingsScroll.visibility = View.VISIBLE
+            tabSettingsBtn.background = gradientBg(Color.parseColor("#4F46E5"), Color.parseColor("#06B6D4"), 99)
+            tabSettingsBtn.setTextColor(Color.WHITE)
+            tabYoutubeBtn.background = roundedBg(Color.parseColor("#F1F5F9"), 99)
+            tabYoutubeBtn.setTextColor(Color.parseColor("#0F172A"))
+        } else {
+            settingsScroll.visibility = View.GONE
+            webView.visibility = View.VISIBLE
+            tabYoutubeBtn.background = gradientBg(Color.parseColor("#FF2442"), Color.parseColor("#FF6B2B"), 99)
+            tabYoutubeBtn.setTextColor(Color.WHITE)
+            tabSettingsBtn.background = roundedBg(Color.parseColor("#F1F5F9"), 99)
+            tabSettingsBtn.setTextColor(Color.parseColor("#0F172A"))
+        }
     }
 
     private fun selectVoice(newVoice: String) {
         if (voice == newVoice) return
         voice = newVoice
         savePrefs()
-        refreshOverlayButtons()
+        refreshUiControls()
         val media = activeMedia
         val idx = currentChunkIdx
         if (translateEnabled && !videoAlreadyUzbek && media != null && idx in media.chunks.indices) {
@@ -624,17 +795,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshOverlayButtons() {
+    private fun updateStatusTexts(topShort: String, fullDetail: String) {
+        topStatusPill.text = topShort
+        statusTv.text = fullDetail
+    }
+
+    private fun refreshUiControls() {
         if (translateEnabled) {
-            fabBtn.text = "🇺🇿 Tarjima: ON"
-            fabBtn.background = gradientBg(Color.parseColor("#4F46E5"), Color.parseColor("#06B6D4"), 99)
-            toggleBtn.text = "✅ Tarjima: YOQILGAN"
+            toggleBtn.text = "✅ O'zbekcha tarjima: YOQILGAN"
             toggleBtn.background = gradientBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), 12)
+            topStatusPill.setTextColor(Color.parseColor("#4F46E5"))
+            if (!initializingMedia && !loadingChunk && !DubAudioHolder.isPlaying()) {
+                topStatusPill.text = "🇺🇿 ON"
+            }
         } else {
-            fabBtn.text = "🇺🇿 Tarjima: OFF"
-            fabBtn.background = roundedBg(Color.parseColor("#334155"), 99)
-            toggleBtn.text = "⚪ Tarjima: O'CHIQ"
+            toggleBtn.text = "⚪ O'zbekcha tarjima: O'CHIQ"
             toggleBtn.background = gradientBg(Color.parseColor("#FF2442"), Color.parseColor("#FF6B2B"), 12)
+            topStatusPill.setTextColor(Color.parseColor("#64748B"))
+            topStatusPill.text = "⚪ OFF"
         }
 
         if (voice == "madina") {
@@ -650,24 +828,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Dubbing Core (Non-blocking Background Threads + Native MediaPlayer) ---
+    // --- Dubbing Core ---
     private fun resetSessionForVideo(newVid: String) {
         sessionGen.incrementAndGet()
         activeVideoId = newVid
         activeMedia = null
         videoAlreadyUzbek = false
         currentChunkIdx = -1
-        currentSubs = emptyList()
         initializingMedia = false
         loadingChunk = false
         prefetchedNextIdx = -1
         DubAudioHolder.stop()
         stopForegroundService()
         uiHandler.post {
-            subtitleTv.visibility = View.GONE
-            refreshOverlayButtons()
+            refreshUiControls()
             if (translateEnabled) {
-                statusTv.text = if (newVid.isEmpty()) "Videoni tanlang" else "⏳ Tayyorlanmoqda..."
+                if (newVid.isEmpty()) {
+                    updateStatusTexts("🇺🇿 ON", "Videoni tanlang")
+                } else {
+                    updateStatusTexts("⏳ Tayyor...", "⏳ Video tayyorlanmoqda...")
+                }
             }
         }
         controlWebVideo("volume", "1.0")
@@ -702,7 +882,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun ensureMediaJob(vid: String, myGen: Int): MediaJob? {
         activeMedia?.let { return it }
-        uiHandler.post { statusTv.text = "⏳ Video tahlil qilinmoqda..." }
+        uiHandler.post { updateStatusTexts("⏳ Tahlil...", "⏳ Video tahlil qilinmoqda...") }
         val body = JSONObject().put("url", "https://www.youtube.com/watch?v=$vid")
         val res = apiCallJson("POST", "/api/init-url", body)
         if (myGen != sessionGen.get()) return null
@@ -744,28 +924,19 @@ class MainActivity : AppCompatActivity() {
         val rawUrl = res.getString("audio_url")
         val fullUrl = if (rawUrl.startsWith("http")) rawUrl else "$serverUrl$rawUrl"
 
-        val trArr = res.optJSONArray("transcript") ?: JSONArray()
-        val subs = ArrayList<SubSeg>(trArr.length())
-        for (i in 0 until trArr.length()) {
-            val s = trArr.getJSONObject(i)
-            val uz = s.optString("uz", "").trim()
-            if (uz.isNotEmpty()) {
-                subs.add(SubSeg(s.optDouble("start", 0.0), s.optDouble("end", 0.0), uz))
-            }
-        }
-        val result = ChunkResult(false, fullUrl, subs)
+        val result = ChunkResult(false, fullUrl, emptyList())
         chunkCache[key] = result
         return result
     }
 
     private fun handleUzbekSkip() {
         videoAlreadyUzbek = true
+        initializingMedia = false
         loadingChunk = false
         DubAudioHolder.stop()
         stopForegroundService()
         uiHandler.post {
-            subtitleTv.visibility = View.GONE
-            statusTv.text = "🇺🇿 Video o'zbek tilida — asl ovozda"
+            updateStatusTexts("🇺🇿 Asl o'zbek", "🇺🇿 Video o'zbek tilida — asl ovozda")
             Toast.makeText(this, "🇺🇿 Bu video o'zbek tilida — tarjima shart emas", Toast.LENGTH_SHORT).show()
         }
         controlWebVideo("volume", "1.0")
@@ -776,14 +947,10 @@ class MainActivity : AppCompatActivity() {
         if (!translateEnabled || videoAlreadyUzbek || vid.isEmpty()) return
         if (initializingMedia || loadingChunk) return
 
-        // Acquire media job once per video without duplicate parallel /api/init-url requests
         if (activeMedia == null) {
             initializingMedia = true
             if (isActivityVisible) controlWebVideo("pause")
-            uiHandler.post {
-                fabBtn.text = "⏳ Yuklanmoqda..."
-                statusTv.text = "⏳ Video tahlil qilinmoqda..."
-            }
+            uiHandler.post { updateStatusTexts("⏳ Tahlil...", "⏳ Video tahlil qilinmoqda...") }
         }
 
         ioPool.execute {
@@ -805,8 +972,7 @@ class MainActivity : AppCompatActivity() {
                     DubAudioHolder.resume((offsetSec * 1000).toInt(), playbackSpeed)
                     controlWebVideo("volume", (origVolPercent / 100.0).toString())
                     uiHandler.post {
-                        fabBtn.text = "🔊 Dublyaj ${idx + 1}/${job.chunks.size}"
-                        statusTv.text = "🎬 Tarjima faol (${idx + 1}/${job.chunks.size})"
+                        updateStatusTexts("🔊 ${idx + 1}/${job.chunks.size}", "🎬 Tarjima faol (${idx + 1}/${job.chunks.size})")
                     }
                 }
             } catch (e: Exception) {
@@ -814,8 +980,7 @@ class MainActivity : AppCompatActivity() {
                 if (myGen == sessionGen.get()) {
                     loadingChunk = false
                     uiHandler.post {
-                        fabBtn.text = "⚠️ Xato (bosing)"
-                        statusTv.text = "⚠️ ${e.message}"
+                        updateStatusTexts("⚠️ Xato", "⚠️ ${e.message}")
                         Toast.makeText(this, "Tarjima xatosi: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -827,14 +992,11 @@ class MainActivity : AppCompatActivity() {
         if (chunkIdx !in job.chunks.indices || myGen != sessionGen.get() || !translateEnabled) return
         loadingChunk = true
         currentChunkIdx = chunkIdx
-        currentSubs = emptyList()
         prefetchedNextIdx = -1
 
         if (isActivityVisible) controlWebVideo("pause")
         uiHandler.post {
-            subtitleTv.visibility = View.GONE
-            fabBtn.text = "⏳ ${chunkIdx + 1}/${job.chunks.size}..."
-            statusTv.text = "⏳ ${chunkIdx + 1}/${job.chunks.size}-bo'lak tayyorlanmoqda..."
+            updateStatusTexts("⏳ ${chunkIdx + 1}/${job.chunks.size}", "⏳ ${chunkIdx + 1}/${job.chunks.size}-bo'lak tayyorlanmoqda...")
         }
 
         ioPool.execute {
@@ -849,7 +1011,6 @@ class MainActivity : AppCompatActivity() {
                     return@execute
                 }
 
-                currentSubs = data.subs
                 val startMs = (offsetSec * 1000.0).toInt().coerceAtLeast(0)
                 startForegroundPlaybackService(job.title, "Bo'lak ${chunkIdx + 1}/${job.chunks.size}")
 
@@ -865,8 +1026,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         loadingChunk = false
                         uiHandler.post {
-                            fabBtn.text = "🔊 Dublyaj ${chunkIdx + 1}/${job.chunks.size}"
-                            statusTv.text = "🎬 Tarjima faol (${chunkIdx + 1}/${job.chunks.size})"
+                            updateStatusTexts("🔊 ${chunkIdx + 1}/${job.chunks.size}", "🎬 Tarjima faol (${chunkIdx + 1}/${job.chunks.size})")
                         }
                         if (isActivityVisible) {
                             val globalTarget = job.chunks[chunkIdx].start + offsetSec
@@ -877,8 +1037,7 @@ class MainActivity : AppCompatActivity() {
                     onError = { msg ->
                         loadingChunk = false
                         uiHandler.post {
-                            fabBtn.text = "⚠️ Audio xato"
-                            statusTv.text = "⚠️ $msg"
+                            updateStatusTexts("⚠️ Audio xato", "⚠️ $msg")
                             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                         }
                     }
@@ -887,8 +1046,7 @@ class MainActivity : AppCompatActivity() {
                 if (myGen == sessionGen.get()) {
                     loadingChunk = false
                     uiHandler.post {
-                        fabBtn.text = "⚠️ Xato (bosing)"
-                        statusTv.text = "⚠️ ${e.message}"
+                        updateStatusTexts("⚠️ Xato", "⚠️ ${e.message}")
                         Toast.makeText(this, "Tarjima xatosi: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -896,25 +1054,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateLiveSubtitleAndPrefetch() {
-        if (!translateEnabled || videoAlreadyUzbek || !DubAudioHolder.isPlaying()) {
-            subtitleTv.visibility = View.GONE
-            return
-        }
-        val posSec = DubAudioHolder.currentPositionMs() / 1000.0
-
-        // Live Uzbek subtitle display
-        val seg = currentSubs.firstOrNull { posSec >= (it.start - 0.15) && posSec <= (it.end + 0.6) }
-        if (seg != null && seg.uz.isNotEmpty() && isActivityVisible) {
-            subtitleTv.text = seg.uz
-            subtitleTv.visibility = View.VISIBLE
-        } else {
-            subtitleTv.visibility = View.GONE
-        }
-
-        // Token-saving lazy prefetch: ONLY chunk + 1 after 20s played
+    private fun maybeLazyPrefetchNext() {
+        if (!translateEnabled || videoAlreadyUzbek || !DubAudioHolder.isPlaying()) return
         val media = activeMedia ?: return
         val next = currentChunkIdx + 1
+        val posSec = DubAudioHolder.currentPositionMs() / 1000.0
         if (next < media.chunks.size && prefetchedNextIdx != next && posSec >= 20.0) {
             prefetchedNextIdx = next
             val mediaId = media.mediaId
@@ -932,7 +1076,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val myGen = sessionGen.get()
-        statusTv.text = "⏳ Eksport tayyorlanmoqda..."
+        updateStatusTexts("⬇️ Eksport...", "⏳ Eksport tayyorlanmoqda...")
 
         ioPool.execute {
             try {
@@ -952,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
                 while (st.optString("status") == "running" && myGen == sessionGen.get()) {
                     val pct = st.optInt("progress", 0)
                     val step = st.optString("step", "")
-                    uiHandler.post { statusTv.text = "⬇️ $pct% — $step" }
+                    uiHandler.post { updateStatusTexts("⬇️ $pct%", "⬇️ $pct% — $step") }
                     Thread.sleep(2000L)
                     st = apiCallJson("GET", "/api/export/$expId")
                 }
@@ -964,14 +1108,14 @@ class MainActivity : AppCompatActivity() {
                     val filename = st.optString("filename", "dublyaj.$fmt")
                     uiHandler.post {
                         enqueueSystemDownload(fullUrl, filename)
-                        statusTv.text = "✅ Yuklanmalar papkasiga tushmoqda!"
+                        updateStatusTexts("✅ Yuklandi", "✅ Yuklanmalar papkasiga tushmoqda!")
                     }
                 } else {
                     val err = st.optString("error", "Eksport xatosi")
-                    uiHandler.post { statusTv.text = "⚠️ $err" }
+                    uiHandler.post { updateStatusTexts("⚠️ Xato", "⚠️ $err") }
                 }
             } catch (e: Exception) {
-                uiHandler.post { statusTv.text = "⚠️ ${e.message}" }
+                uiHandler.post { updateStatusTexts("⚠️ Xato", "⚠️ ${e.message}") }
             }
         }
     }
@@ -1044,7 +1188,7 @@ class MainActivity : AppCompatActivity() {
                 "pause" -> {
                     if (isActivityVisible && !loadingChunk && !initializingMedia) {
                         DubAudioHolder.pause()
-                        uiHandler.post { statusTv.text = "⏸ Pauzada" }
+                        uiHandler.post { updateStatusTexts("⏸ Pauza", "⏸ Pauzada") }
                     }
                 }
                 "ratechange" -> {
