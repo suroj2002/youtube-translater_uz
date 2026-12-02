@@ -73,7 +73,13 @@ def init_db() -> None:
         conn.execute(
             """
             INSERT OR IGNORE INTO users (access_key, name, is_active, max_devices, expires_at)
-            VALUES ('ADMIN-2026', 'Admin', 1, 3, NULL)
+            VALUES ('ADMIN-2026', 'Admin', 1, 100, NULL)
+            """
+        )
+        conn.execute(
+            """
+            UPDATE users SET max_devices = 100
+            WHERE access_key = 'ADMIN-2026' AND max_devices < 100
             """
         )
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(media_jobs)").fetchall()}

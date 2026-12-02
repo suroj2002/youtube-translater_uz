@@ -98,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var videoAlreadyUzbek: Boolean = false
     @Volatile private var currentChunkIdx: Int = -1
     @Volatile private var currentSubs: List<SubSeg> = emptyList()
+    @Volatile private var initializingMedia: Boolean = false
     @Volatile private var loadingChunk: Boolean = false
     @Volatile private var prefetchedNextIdx: Int = -1
     @Volatile private var playbackSpeed: Float = 1.0f
@@ -657,12 +658,14 @@ class MainActivity : AppCompatActivity() {
         videoAlreadyUzbek = false
         currentChunkIdx = -1
         currentSubs = emptyList()
+        initializingMedia = false
         loadingChunk = false
         prefetchedNextIdx = -1
         DubAudioHolder.stop()
         stopForegroundService()
         uiHandler.post {
             subtitleTv.visibility = View.GONE
+            refreshOverlayButtons()
             if (translateEnabled) {
                 statusTv.text = if (newVid.isEmpty()) "Videoni tanlang" else "⏳ Tayyorlanmoqda..."
             }
@@ -771,10 +774,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun startOrSyncAtVideoTime(vid: String, videoSec: Double, myGen: Int) {
         if (!translateEnabled || videoAlreadyUzbek || vid.isEmpty()) return
+        if (initializingMedia || loadingChunk) return
+
+        // Acquire media job once per video without duplicate parallel /api/init-url requests
+        if (activeMedia == null) {
+            initializingMedia = true
+            if (isActivityVisible) controlWebVideo("pause")
+            uiHandler.post {
+                fabBtn.text = "⏳ Yuklanmoqda..."
+                statusTv.text = "⏳ Video tahlil qilinmoqda..."
+            }
+        }
+
         ioPool.execute {
             try {
-                val job = ensureMediaJob(vid, myGen) ?: return@execute
-                if (myGen != sessionGen.get() || !translateEnabled) return@execute
+                val job = ensureMediaJob(vid, myGen)
+                initializingMedia = false
+                if (job == null || myGen != sessionGen.get() || !translateEnabled) return@execute
                 if (job.isUzbek) {
                     handleUzbekSkip()
                     return@execute
@@ -788,12 +804,20 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     DubAudioHolder.resume((offsetSec * 1000).toInt(), playbackSpeed)
                     controlWebVideo("volume", (origVolPercent / 100.0).toString())
-                    uiHandler.post { statusTv.text = "🎬 Tarjima faol (${idx + 1}/${job.chunks.size})" }
+                    uiHandler.post {
+                        fabBtn.text = "🔊 Dublyaj ${idx + 1}/${job.chunks.size}"
+                        statusTv.text = "🎬 Tarjima faol (${idx + 1}/${job.chunks.size})"
+                    }
                 }
             } catch (e: Exception) {
+                initializingMedia = false
                 if (myGen == sessionGen.get()) {
                     loadingChunk = false
-                    uiHandler.post { statusTv.text = "⚠️ ${e.message}" }
+                    uiHandler.post {
+                        fabBtn.text = "⚠️ Xato (bosing)"
+                        statusTv.text = "⚠️ ${e.message}"
+                        Toast.makeText(this, "Tarjima xatosi: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -809,6 +833,7 @@ class MainActivity : AppCompatActivity() {
         if (isActivityVisible) controlWebVideo("pause")
         uiHandler.post {
             subtitleTv.visibility = View.GONE
+            fabBtn.text = "⏳ ${chunkIdx + 1}/${job.chunks.size}..."
             statusTv.text = "⏳ ${chunkIdx + 1}/${job.chunks.size}-bo'lak tayyorlanmoqda..."
         }
 
@@ -816,6 +841,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val data = fetchChunkSync(job.mediaId, chunkIdx, voice)
                 if (myGen != sessionGen.get() || !translateEnabled || activeMedia?.mediaId != job.mediaId) {
+                    loadingChunk = false
                     return@execute
                 }
                 if (data.alreadyUzbek) {
@@ -834,10 +860,12 @@ class MainActivity : AppCompatActivity() {
                     onReady = {
                         if (myGen != sessionGen.get() || !translateEnabled) {
                             DubAudioHolder.stop()
+                            loadingChunk = false
                             return@playUrl
                         }
                         loadingChunk = false
                         uiHandler.post {
+                            fabBtn.text = "🔊 Dublyaj ${chunkIdx + 1}/${job.chunks.size}"
                             statusTv.text = "🎬 Tarjima faol (${chunkIdx + 1}/${job.chunks.size})"
                         }
                         if (isActivityVisible) {
@@ -848,13 +876,21 @@ class MainActivity : AppCompatActivity() {
                     },
                     onError = { msg ->
                         loadingChunk = false
-                        uiHandler.post { statusTv.text = "⚠️ $msg" }
+                        uiHandler.post {
+                            fabBtn.text = "⚠️ Audio xato"
+                            statusTv.text = "⚠️ $msg"
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }
                     }
                 )
             } catch (e: Exception) {
                 if (myGen == sessionGen.get()) {
                     loadingChunk = false
-                    uiHandler.post { statusTv.text = "⚠️ ${e.message}" }
+                    uiHandler.post {
+                        fabBtn.text = "⚠️ Xato (bosing)"
+                        statusTv.text = "⚠️ ${e.message}"
+                        Toast.makeText(this, "Tarjima xatosi: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -999,16 +1035,14 @@ class MainActivity : AppCompatActivity() {
 
             when (event) {
                 "play", "seeked" -> {
-                    if (!loadingChunk) {
+                    if (!loadingChunk && !initializingMedia) {
                         startOrSyncAtVideoTime(videoId, currentTime, sessionGen.get())
                     } else {
                         controlWebVideo("pause")
                     }
                 }
                 "pause" -> {
-                    // Crucial: ONLY pause dubbing if screen is ON (user tapped pause)!
-                    // If screen was just turned off (isActivityVisible == false), keep playing in background!
-                    if (isActivityVisible && !loadingChunk) {
+                    if (isActivityVisible && !loadingChunk && !initializingMedia) {
                         DubAudioHolder.pause()
                         uiHandler.post { statusTv.text = "⏸ Pauzada" }
                     }
@@ -1017,13 +1051,21 @@ class MainActivity : AppCompatActivity() {
                     DubAudioHolder.setSpeed(playbackSpeed)
                 }
                 "tick" -> {
-                    val media = activeMedia ?: return
+                    val media = activeMedia
+                    if (media == null) {
+                        if (!paused && !initializingMedia && !loadingChunk) {
+                            startOrSyncAtVideoTime(videoId, currentTime, sessionGen.get())
+                        }
+                        return
+                    }
                     val idx = currentChunkIdx
                     if (!loadingChunk && idx in media.chunks.indices && DubAudioHolder.isPlaying()) {
                         val dubGlobal = media.chunks[idx].start + (DubAudioHolder.currentPositionMs() / 1000.0)
                         if (kotlin.math.abs(currentTime - dubGlobal) > 1.8) {
                             controlWebVideo("seek", dubGlobal.toString())
                         }
+                    } else if (!paused && !loadingChunk && !DubAudioHolder.isPrepared) {
+                        startOrSyncAtVideoTime(videoId, currentTime, sessionGen.get())
                     }
                 }
             }

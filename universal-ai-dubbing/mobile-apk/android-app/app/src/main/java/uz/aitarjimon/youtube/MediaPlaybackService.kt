@@ -40,14 +40,16 @@ object DubAudioHolder {
             mp.setOnPreparedListener { p ->
                 if (player !== p) return@setOnPreparedListener
                 isPrepared = true
-                try {
-                    if (startOffsetMs > 0 && startOffsetMs < p.duration) {
-                        p.seekTo(startOffsetMs)
-                    }
-                    p.playbackParams = PlaybackParams().setSpeed(speed.coerceIn(0.5f, 2.0f))
-                } catch (_: Exception) {
+                if (startOffsetMs > 0 && startOffsetMs < p.duration) {
+                    p.seekTo(startOffsetMs)
                 }
                 p.start()
+                if (kotlin.math.abs(speed - 1.0f) > 0.05f) {
+                    try {
+                        p.playbackParams = PlaybackParams().setSpeed(speed.coerceIn(0.5f, 2.0f))
+                    } catch (_: Exception) {
+                    }
+                }
                 onReady()
             }
             mp.setOnCompletionListener { p ->

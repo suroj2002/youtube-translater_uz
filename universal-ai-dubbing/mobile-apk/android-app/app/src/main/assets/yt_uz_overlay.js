@@ -55,22 +55,25 @@
   setInterval(() => {
     const vid = parseVideoId();
     const v = findVideo();
+    const adPlaying = !!document.querySelector(".ad-showing");
     if (vid !== lastVideoId) {
       lastVideoId = vid;
       emit("video_change", v);
     }
+    if (adPlaying) return;
+
     if (v && v !== hookedVideo) {
       hookedVideo = v;
       v.addEventListener("play", () => {
-        if (Date.now() < programmaticUntil) return;
+        if (Date.now() < programmaticUntil || document.querySelector(".ad-showing")) return;
         emit("play", v);
       });
       v.addEventListener("pause", () => {
-        if (Date.now() < programmaticUntil) return;
+        if (Date.now() < programmaticUntil || document.querySelector(".ad-showing")) return;
         emit("pause", v);
       });
       v.addEventListener("seeked", () => {
-        if (Date.now() < programmaticUntil) return;
+        if (Date.now() < programmaticUntil || document.querySelector(".ad-showing")) return;
         emit("seeked", v);
       });
       v.addEventListener("ratechange", () => {
