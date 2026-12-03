@@ -129,36 +129,51 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        loadPrefs()
-        requestNotificationPermissionIfNeeded()
+        try {
+            loadPrefs()
+            requestNotificationPermissionIfNeeded()
 
-        sensorScript = assets.open("yt_uz_overlay.js").bufferedReader().use { it.readText() }
+            sensorScript = assets.open("yt_uz_overlay.js").bufferedReader().use { it.readText() }
 
-        rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
-        }
-
-        // Handle status bar, bottom gesture bar, and display cutouts cleanly on Android 8..15+
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, rootContainer).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            if (customVideoView == null) {
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            } else {
-                v.setPadding(0, 0, 0, 0)
+            rootContainer = FrameLayout(this).apply {
+                setBackgroundColor(Color.WHITE)
             }
-            insets
-        }
 
-        buildTwoMenuLayout()
-        setContentView(rootContainer)
-        configureWebView()
+            buildTwoMenuLayout()
+            setContentView(rootContainer)
+
+            // Configure status bar & insets strictly AFTER setContentView so AppCompat sub-decor is ready
+            runCatching {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = true
+                    isAppearanceLightNavigationBars = true
+                }
+                ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+                    val bars = insets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                    )
+                    if (customVideoView == null) {
+                        v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                    } else {
+                        v.setPadding(0, 0, 0, 0)
+                    }
+                    insets
+                }
+                ViewCompat.requestApplyInsets(rootContainer)
+            }
+
+            configureWebView()
+        } catch (e: Throwable) {
+            val errTv = TextView(this).apply {
+                text = "Ilova ishga tushishida xatolik:\n${e.javaClass.simpleName}: ${e.message}"
+                setTextColor(Color.RED)
+                setPadding(36, 96, 36, 36)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            }
+            setContentView(errTv)
+            return
+        }
 
         DubAudioHolder.onTrackEnded = {
             val myGen = sessionGen.get()
