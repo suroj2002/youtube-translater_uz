@@ -555,7 +555,7 @@ def _prepare_youtube_subtitle_job(
 
     return save_media_job(
         media_id=media_id,
-        source_type="youtube_subs",
+        source_type="youtube",
         title=title,
         duration_sec=duration_sec,
         source_audio_path="",
@@ -667,7 +667,8 @@ async def process_url_media(
     async with get_media_lock(media_id):
         existing = await asyncio.to_thread(get_media_job, media_id)
         if existing and existing["chunks"]:
-            if existing["source_type"] == "youtube_subs":
+            is_cached_subs = any(isinstance(c, dict) and "segments" in c for c in existing["chunks"])
+            if is_cached_subs:
                 return _format_job_response(existing)
             if existing["source_audio_path"] and Path(existing["source_audio_path"]).is_file():
                 return _format_job_response(existing)

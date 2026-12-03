@@ -631,9 +631,7 @@ async def process_media_chunk(media_id: str, chunk_index: int, voice: str) -> di
         start_sec = float(chunk_meta["start"])
         end_sec = float(chunk_meta["end"])
         chunk_duration = max(0.5, end_sec - start_sec)
-        is_subtitle_job = job.get("source_type") == "youtube_subs" or (
-            isinstance(chunk_meta, dict) and "segments" in chunk_meta
-        )
+        is_subtitle_job = isinstance(chunk_meta, dict) and "segments" in chunk_meta
 
         source_path = Path(job["source_audio_path"]) if job.get("source_audio_path") else None
         if not is_subtitle_job and (source_path is None or not source_path.is_file()):
