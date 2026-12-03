@@ -627,30 +627,45 @@ async def process_media_chunk(media_id: str, chunk_index: int, voice: str) -> di
                 detail=f"chunk_index={chunk_index} mavjud emas (jami: {len(chunks_meta)})",
             )
 
-        source_path = Path(job["source_audio_path"])
-        if not source_path.is_file():
-            raise HTTPException(status_code=404, detail="Manba audio fayl topilmadi (qayta oching)")
-
         chunk_meta = chunks_meta[chunk_index]
         start_sec = float(chunk_meta["start"])
         end_sec = float(chunk_meta["end"])
         chunk_duration = max(0.5, end_sec - start_sec)
+        is_subtitle_job = job.get("source_type") == "youtube_subs" or (
+            isinstance(chunk_meta, dict) and "segments" in chunk_meta
+        )
+
+        source_path = Path(job["source_audio_path"]) if job.get("source_audio_path") else None
+        if not is_subtitle_job and (source_path is None or not source_path.is_file()):
+            raise HTTPException(status_code=404, detail="Manba audio fayl topilmadi (qayta oching)")
 
         with tempfile.TemporaryDirectory(prefix="uad_chunk_") as tmp_dir_str:
             work_dir = Path(tmp_dir_str)
 
             translated = await asyncio.to_thread(_load_saved_transcript, chunks_dir, clean_media_id, chunk_index)
             if translated is None:
-                slice_mp3 = work_dir / "slice.mp3"
-                try:
-                    await asyncio.to_thread(slice_audio_chunk, source_path, start_sec, end_sec, slice_mp3)
-                    detected_lang, stt_segments = await asyncio.to_thread(
-                        transcribe_chunk_groq, slice_mp3, chunk_duration
-                    )
-                except HTTPException:
-                    raise
-                except Exception as exc:
-                    raise HTTPException(status_code=502, detail=f"Groq Whisper xatoligi: {exc}") from exc
+                if is_subtitle_job:
+                    detected_lang = str(chunk_meta.get("lang") or "").strip()
+                    stt_segments = [
+                        {
+                            "start": float(s.get("start", 0.0)),
+                            "end": float(s.get("end", 0.5)),
+                            "text": str(s.get("text", "")).strip(),
+                        }
+                        for s in (chunk_meta.get("segments") or [])
+                        if str(s.get("text", "")).strip()
+                    ]
+                else:
+                    slice_mp3 = work_dir / "slice.mp3"
+                    try:
+                        await asyncio.to_thread(slice_audio_chunk, source_path, start_sec, end_sec, slice_mp3)
+                        detected_lang, stt_segments = await asyncio.to_thread(
+                            transcribe_chunk_groq, slice_mp3, chunk_duration
+                        )
+                    except HTTPException:
+                        raise
+                    except Exception as exc:
+                        raise HTTPException(status_code=502, detail=f"Groq Whisper xatoligi: {exc}") from exc
 
                 combined_stt = " ".join(s["text"] for s in stt_segments)
                 if stt_segments and is_uzbek_speech(detected_lang, combined_stt):

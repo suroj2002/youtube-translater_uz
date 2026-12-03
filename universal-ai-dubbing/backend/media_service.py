@@ -11,11 +11,18 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import aiofiles
 import yt_dlp
 from fastapi import HTTPException, UploadFile
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (
+    IpBlocked,
+    NoTranscriptFound,
+    RequestBlocked,
+    YouTubeTranscriptApiException,
+)
 from yt_dlp.utils import DownloadError
 
 from database import BASE_DIR, get_media_job, save_media_job
@@ -343,15 +350,218 @@ def _format_job_response(job: dict) -> dict:
     """Format a media_jobs record into the standard API response payload."""
     _, chunks_dir = get_storage_dirs()
     is_uz = (chunks_dir / f"{job['media_id']}_is_uzbek.flag").is_file()
+    public_chunks = [
+        {"index": int(c["index"]), "start": float(c["start"]), "end": float(c["end"])}
+        for c in (job.get("chunks") or [])
+    ]
     return {
         "media_id": job["media_id"],
         "source_type": job["source_type"],
         "title": job["title"],
         "duration": float(job["duration_sec"]),
-        "chunks": job["chunks"],
+        "chunks": public_chunks,
         "source_url": job.get("source_url") or "",
         "is_uzbek": is_uz,
     }
+
+
+_NON_SPEECH_SUB_RE = re.compile(
+    r"^[\[\(♪♫\s]*([♪♫]+|music|musiqa|applause|laughter)[\]\)\s♪♫]*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_youtube_video_id(url: str) -> str:
+    """Extract 11-char YouTube video ID from standard watch, short, embed, or youtu.be URLs."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    parts = [p for p in parsed.path.split("/") if p]
+    if host.endswith("youtu.be") and parts:
+        return parts[0].strip()
+    q_v = parse_qs(parsed.query).get("v")
+    if q_v and q_v[0]:
+        return q_v[0].strip()
+    for marker in ("shorts", "embed", "live"):
+        if marker in parts:
+            idx = parts.index(marker)
+            if idx + 1 < len(parts):
+                return parts[idx + 1].strip()
+    return ""
+
+
+def _normalize_raw_snippets(raw_items: list[dict]) -> list[dict]:
+    """Clean and normalize raw subtitle snippets into [{start, duration, text}]."""
+    cleaned: list[dict] = []
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            continue
+        text = " ".join(str(item.get("text", "")).split())
+        if not text or _NON_SPEECH_SUB_RE.match(text):
+            continue
+        try:
+            start = max(0.0, float(item.get("start", 0.0)))
+            dur = max(0.1, float(item.get("duration", 2.0)))
+        except (TypeError, ValueError):
+            continue
+        cleaned.append({"start": round(start, 3), "duration": round(dur, 3), "text": text})
+    cleaned.sort(key=lambda x: x["start"])
+    return cleaned
+
+
+def _fetch_youtube_transcript(video_id: str) -> tuple[str, list[dict]]:
+    """Fetch YouTube captions via youtube-transcript-api ONLY (never downloads audio)."""
+    if not video_id:
+        raise RuntimeError("YouTube video ID aniqlanmadi")
+
+    api = YouTubeTranscriptApi()
+    try:
+        transcript_list = api.list(video_id)
+    except (RequestBlocked, IpBlocked) as exc:
+        raise RuntimeError(
+            "YouTube server IP dan subtitr so'rovini vaqtincha chekladi. "
+            "Android ilova (YouTube UZ AI APK) orqali oching — u subtitrni to'g'ridan-to'g'ri telefoningizdan oladi."
+        ) from exc
+    except YouTubeTranscriptApiException as exc:
+        raise RuntimeError("Bu YouTube videoda tayyor subtitr topilmadi") from exc
+
+    try:
+        transcript = transcript_list.find_transcript(["en", "ru", "en-US", "en-GB", "ru-RU"])
+    except NoTranscriptFound:
+        available = list(transcript_list)
+        if not available:
+            raise RuntimeError("Bu YouTube videoda tayyor subtitr topilmadi")
+        manual = next((t for t in available if not t.is_generated), None)
+        transcript = manual or available[0]
+
+    lang_code = str(getattr(transcript, "language_code", "") or "").strip().lower()
+    try:
+        raw_items = transcript.fetch().to_raw_data()
+    except (RequestBlocked, IpBlocked) as exc:
+        raise RuntimeError(
+            "YouTube server IP dan subtitr so'rovini vaqtincha chekladi. "
+            "Android ilova (YouTube UZ AI APK) orqali oching."
+        ) from exc
+    except YouTubeTranscriptApiException as exc:
+        raise RuntimeError("Bu YouTube videoda tayyor subtitr topilmadi") from exc
+
+    cleaned = _normalize_raw_snippets(raw_items)
+    if not cleaned:
+        raise RuntimeError("Bu YouTube videoda tayyor subtitr bo'sh")
+    return lang_code, cleaned
+
+
+def build_subtitle_chunks(
+    snippets: list[dict],
+    detected_lang: str = "",
+    target_sec: float = 60.0,
+    max_sec: float = 75.0,
+) -> tuple[float, list[dict]]:
+    """Group subtitle snippets into ~60s chunks with relative ~4-7.5s dubbing phrases."""
+    if not snippets:
+        raise RuntimeError("Subtitr matni bo'sh")
+
+    total_dur = max(
+        (s["start"] + max(0.5, s["duration"]) for s in snippets),
+        default=60.0,
+    )
+    total_dur = round(max(1.0, total_dur), 2)
+
+    # First partition snippets into ~60s buckets
+    buckets: list[tuple[float, float, list[dict]]] = []
+    cur_start = 0.0
+    cur_items: list[dict] = []
+
+    for snip in snippets:
+        s_start = float(snip["start"])
+        s_end = s_start + max(0.25, float(snip["duration"]))
+        if cur_items and (s_start - cur_start) >= target_sec:
+            prev_text = cur_items[-1]["text"]
+            reached_max = (s_start - cur_start) >= max_sec
+            if reached_max or prev_text.endswith((".", "!", "?", "…")):
+                chunk_end = max(cur_start + 1.0, s_start)
+                buckets.append((cur_start, chunk_end, cur_items))
+                cur_start = chunk_end
+                cur_items = []
+        cur_items.append({"start": s_start, "end": s_end, "text": snip["text"]})
+
+    if cur_items:
+        last_end = max(total_dur, cur_items[-1]["end"])
+        buckets.append((cur_start, round(last_end, 2), cur_items))
+
+    chunks: list[dict] = []
+    for idx, (c_start, c_end, items) in enumerate(buckets):
+        c_dur = max(1.0, c_end - c_start)
+        rel_segs: list[dict] = []
+        for it in items:
+            rs = max(0.0, min(c_dur, it["start"] - c_start))
+            re_ = max(rs + 0.25, min(c_dur, it["end"] - c_start))
+            rel_segs.append({"start": round(rs, 2), "end": round(re_, 2), "text": it["text"]})
+
+        # Merge short consecutive caption lines into natural ~4-7.5s dubbing phrases
+        merged: list[dict] = []
+        for seg in rel_segs:
+            if (
+                merged
+                and (seg["end"] - merged[-1]["start"]) <= 7.5
+                and (seg["start"] - merged[-1]["end"]) <= 0.75
+                and (
+                    (merged[-1]["end"] - merged[-1]["start"]) < 3.5
+                    or not merged[-1]["text"].endswith((".", "!", "?"))
+                )
+            ):
+                merged[-1]["end"] = seg["end"]
+                merged[-1]["text"] = f"{merged[-1]['text']} {seg['text']}".strip()
+            else:
+                merged.append(seg)
+
+        chunks.append(
+            {
+                "index": idx,
+                "start": round(c_start, 2),
+                "end": round(c_end, 2),
+                "lang": detected_lang,
+                "segments": merged,
+            }
+        )
+
+    return total_dur, chunks
+
+
+def _prepare_youtube_subtitle_job(
+    url: str,
+    media_id: str,
+    client_transcript: list[dict] | None = None,
+    client_title: str | None = None,
+    client_language: str | None = None,
+) -> dict:
+    """Prepare a YouTube dubbing job purely from captions (zero YouTube audio download)."""
+    _, chunks_dir = get_storage_dirs()
+    video_id = _extract_youtube_video_id(url)
+
+    lang_code = (client_language or "").strip().lower()
+    snippets = _normalize_raw_snippets(client_transcript or [])
+
+    if not snippets:
+        fetched_lang, snippets = _fetch_youtube_transcript(video_id)
+        if not lang_code:
+            lang_code = fetched_lang
+
+    is_uzbek_meta = lang_code == "uz" or lang_code.startswith("uz-")
+    if is_uzbek_meta:
+        (chunks_dir / f"{media_id}_is_uzbek.flag").write_text("uz", encoding="utf-8")
+
+    title = (client_title or "").strip() or (f"YouTube ({video_id})" if video_id else url)
+    duration_sec, chunks = build_subtitle_chunks(snippets, detected_lang=lang_code)
+
+    return save_media_job(
+        media_id=media_id,
+        source_type="youtube_subs",
+        title=title,
+        duration_sec=duration_sec,
+        source_audio_path="",
+        chunks=chunks,
+        source_url=url,
+    )
 
 
 def _download_and_prepare_url(url: str, media_id: str, source_type: str) -> dict:
@@ -431,24 +641,49 @@ def _download_and_prepare_url(url: str, media_id: str, source_type: str) -> dict
     )
 
 
-async def process_url_media(url: str) -> dict:
-    """Ingest any supported site URL, cache or extract mono 16kHz audio, and return chunks."""
+async def process_url_media(
+    url: str,
+    client_transcript: list[dict] | None = None,
+    client_title: str | None = None,
+    client_language: str | None = None,
+) -> dict:
+    """Ingest YouTube via captions only (zero audio download) or generic URL via yt-dlp."""
     clean_url = (url or "").strip()
     parsed = urlparse(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(status_code=400, detail="To'g'ri http/https havola kiriting")
 
     host = (parsed.hostname or "").lower()
-    source_type = "youtube" if host in YOUTUBE_HOSTS or host.endswith(".youtube.com") else "url"
-    media_id = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:16]
+    is_youtube = host in YOUTUBE_HOSTS or host.endswith(".youtube.com")
+    source_type = "youtube" if is_youtube else "url"
+
+    if is_youtube:
+        vid = _extract_youtube_video_id(clean_url)
+        canonical_key = f"yt_subs:{vid}" if vid else f"yt_subs:{clean_url}"
+        media_id = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()[:16]
+    else:
+        media_id = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:16]
 
     async with get_media_lock(media_id):
         existing = await asyncio.to_thread(get_media_job, media_id)
-        if existing and existing["chunks"] and Path(existing["source_audio_path"]).is_file():
-            return _format_job_response(existing)
+        if existing and existing["chunks"]:
+            if existing["source_type"] == "youtube_subs":
+                return _format_job_response(existing)
+            if existing["source_audio_path"] and Path(existing["source_audio_path"]).is_file():
+                return _format_job_response(existing)
 
         try:
-            job = await asyncio.to_thread(_download_and_prepare_url, clean_url, media_id, source_type)
+            if is_youtube:
+                job = await asyncio.to_thread(
+                    _prepare_youtube_subtitle_job,
+                    clean_url,
+                    media_id,
+                    client_transcript,
+                    client_title,
+                    client_language,
+                )
+            else:
+                job = await asyncio.to_thread(_download_and_prepare_url, clean_url, media_id, source_type)
         except DownloadError as exc:
             raise HTTPException(status_code=400, detail=f"Havoladan media yuklab bo'lmadi: {exc}") from exc
         except RuntimeError as exc:

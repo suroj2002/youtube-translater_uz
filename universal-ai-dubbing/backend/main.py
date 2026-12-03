@@ -72,6 +72,9 @@ class InitUrlRequest(BaseModel):
     """Request payload for URL-based media ingestion."""
 
     url: str = Field(min_length=5, description="YouTube, Instagram, TikTok yoki istalgan video/audio havolasi")
+    transcript: list[dict] | None = Field(default=None, description="Mijozdan yuborilgan tayyor YouTube subtitr segmentlari")
+    title: str | None = Field(default=None, description="Ixtiyoriy video sarlavhasi")
+    language: str | None = Field(default=None, description="Ixtiyoriy subtitr tili kodi")
 
 
 class ChunkRequest(BaseModel):
@@ -140,8 +143,13 @@ async def init_url(
     payload: InitUrlRequest,
     _user: dict = Depends(verify_access),
 ) -> dict:
-    """Download audio stream from URL, split into ~60s chunks, and cache metadata."""
-    return await process_url_media(payload.url)
+    """Ingest YouTube via subtitles only (zero audio download) or generic URL via yt-dlp."""
+    return await process_url_media(
+        payload.url,
+        client_transcript=payload.transcript,
+        client_title=payload.title,
+        client_language=payload.language,
+    )
 
 
 @app.post("/api/init-upload")

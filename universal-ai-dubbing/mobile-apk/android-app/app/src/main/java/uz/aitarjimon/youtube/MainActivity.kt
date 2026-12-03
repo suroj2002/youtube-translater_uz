@@ -52,7 +52,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.regex.Pattern
 
@@ -66,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     data class ChunkMeta(val index: Int, val start: Double, val end: Double)
     data class SubSeg(val start: Double, val end: Double, val uz: String)
     data class ChunkResult(val alreadyUzbek: Boolean, val audioUrl: String, val subs: List<SubSeg>)
+    data class ClientTranscript(val title: String, val language: String, val snippetsJson: String)
     data class MediaJob(
         val mediaId: String,
         val title: String,
@@ -118,6 +121,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var playbackSpeed: Float = 1.0f
     @Volatile private var isActivityVisible: Boolean = true
     private val chunkCache = ConcurrentHashMap<String, ChunkResult>()
+    private val transcriptCache = ConcurrentHashMap<String, ClientTranscript>()
+    private val transcriptLatches = ConcurrentHashMap<String, CountDownLatch>()
 
     private val prefetchTicker = object : Runnable {
         override fun run() {
@@ -895,10 +900,38 @@ class MainActivity : AppCompatActivity() {
         return json
     }
 
+    private fun requestWebViewTranscript(vid: String): ClientTranscript? {
+        transcriptCache[vid]?.let { if (it.snippetsJson.startsWith("[")) return it }
+        val latch = CountDownLatch(1)
+        transcriptLatches[vid] = latch
+        val safeVid = vid.replace("'", "")
+        uiHandler.post {
+            webView.evaluateJavascript(
+                "window.__ytUzFetchTranscript && window.__ytUzFetchTranscript('$safeVid');",
+                null
+            )
+        }
+        runCatching { latch.await(4500L, TimeUnit.MILLISECONDS) }
+        transcriptLatches.remove(vid)
+        return transcriptCache[vid]?.takeIf { it.snippetsJson.startsWith("[") }
+    }
+
     private fun ensureMediaJob(vid: String, myGen: Int): MediaJob? {
         activeMedia?.let { return it }
-        uiHandler.post { updateStatusTexts("⏳ Tahlil...", "⏳ Video tahlil qilinmoqda...") }
+        uiHandler.post { updateStatusTexts("⏳ Subtitr...", "⏳ YouTube subtitri olinmoqda...") }
         val body = JSONObject().put("url", "https://www.youtube.com/watch?v=$vid")
+        val clientSub = requestWebViewTranscript(vid)
+        if (myGen != sessionGen.get()) return null
+        if (clientSub != null) {
+            runCatching {
+                val arr = JSONArray(clientSub.snippetsJson)
+                if (arr.length() > 0) {
+                    body.put("transcript", arr)
+                    if (clientSub.title.isNotBlank()) body.put("title", clientSub.title)
+                    if (clientSub.language.isNotBlank()) body.put("language", clientSub.language)
+                }
+            }
+        }
         val res = apiCallJson("POST", "/api/init-url", body)
         if (myGen != sessionGen.get()) return null
 
@@ -1178,6 +1211,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class JsSensorBridge {
+        @JavascriptInterface
+        fun onTranscriptReady(videoId: String, title: String, lang: String, snippetsJson: String) {
+            if (videoId.isNotEmpty() && snippetsJson.startsWith("[")) {
+                transcriptCache[videoId] = ClientTranscript(title, lang, snippetsJson)
+            }
+            transcriptLatches[videoId]?.countDown()
+        }
+
         @JavascriptInterface
         fun onVideoEvent(event: String, videoId: String, currentTime: Double, rate: Double, paused: Boolean) {
             if (rate > 0.2) playbackSpeed = rate.toFloat()
