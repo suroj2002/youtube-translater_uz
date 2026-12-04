@@ -359,6 +359,11 @@ class MainActivity : AppCompatActivity() {
                 return !(url.startsWith("http://") || url.startsWith("https://"))
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                injectSensorIfNeeded(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectSensorIfNeeded(url)
@@ -911,7 +916,7 @@ class MainActivity : AppCompatActivity() {
                 null
             )
         }
-        runCatching { latch.await(4500L, TimeUnit.MILLISECONDS) }
+        runCatching { latch.await(7500L, TimeUnit.MILLISECONDS) }
         transcriptLatches.remove(vid)
         return transcriptCache[vid]?.takeIf { it.snippetsJson.startsWith("[") }
     }
