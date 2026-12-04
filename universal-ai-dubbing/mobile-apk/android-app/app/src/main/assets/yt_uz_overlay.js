@@ -51,34 +51,52 @@
     }
   }
 
+  function decodeXmlEntities(s) {
+    return s
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'");
+  }
+
   function parseXmlTimedText(rawText) {
     if (!rawText || !rawText.trim().startsWith("<")) return null;
     try {
-      const doc = new DOMParser().parseFromString(rawText, "text/xml");
       const snippets = [];
-      const pNodes = doc.querySelectorAll("p");
-      if (pNodes.length > 0) {
-        for (const p of pNodes) {
-          const text = (p.textContent || "").replace(/\s+/g, " ").trim();
-          if (!text) continue;
-          const tMs = Number(p.getAttribute("t") || 0);
-          const dMs = Number(p.getAttribute("d") || 2000);
-          snippets.push({
-            start: Number((tMs / 1000).toFixed(3)),
-            duration: Number((dMs / 1000).toFixed(3)),
-            text,
-          });
-        }
-        return snippets.length > 0 ? snippets : null;
-      }
-      const tNodes = doc.querySelectorAll("text");
-      for (const t of tNodes) {
-        const text = (t.textContent || "").replace(/\s+/g, " ").trim();
-        if (!text) continue;
+      // Format 1: srv3 <p t="1234" d="567">...<s>word</s>...</p>
+      const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+      let m;
+      while ((m = pRe.exec(rawText)) !== null) {
+        const attrs = m[1];
+        const inner = decodeXmlEntities(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+        if (!inner) continue;
+        const tm = /\bt="(\d+)"/.exec(attrs);
+        const dm = /\bd="(\d+)"/.exec(attrs);
+        if (!tm) continue;
         snippets.push({
-          start: Number(Number(t.getAttribute("start") || 0).toFixed(3)),
-          duration: Number(Number(t.getAttribute("dur") || 2).toFixed(3)),
-          text,
+          start: Number((Number(tm[1]) / 1000).toFixed(3)),
+          duration: Number(((dm ? Number(dm[1]) : 2000) / 1000).toFixed(3)),
+          text: inner,
+        });
+      }
+      if (snippets.length > 0) return snippets;
+
+      // Format 2: srv1 <text start="1.23" dur="4.56">...</text>
+      const tRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+      while ((m = tRe.exec(rawText)) !== null) {
+        const attrs = m[1];
+        const inner = decodeXmlEntities(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+        if (!inner) continue;
+        const sm = /\bstart="([0-9.]+)"/.exec(attrs);
+        const dm = /\bdur="([0-9.]+)"/.exec(attrs);
+        if (!sm) continue;
+        snippets.push({
+          start: Number(Number(sm[1]).toFixed(3)),
+          duration: Number(Number(dm ? dm[1] : 2).toFixed(3)),
+          text: inner,
         });
       }
       return snippets.length > 0 ? snippets : null;

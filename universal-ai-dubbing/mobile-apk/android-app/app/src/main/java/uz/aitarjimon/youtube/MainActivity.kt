@@ -905,6 +905,196 @@ class MainActivity : AppCompatActivity() {
         return json
     }
 
+    private fun decodeXmlEntities(raw: String): String {
+        var s = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+        s = Regex("&#(\\d+);").replace(s) { m ->
+            val code = m.groupValues[1].toIntOrNull()
+            if (code != null) code.toChar().toString() else m.value
+        }
+        s = Regex("&#x([0-9a-fA-F]+);").replace(s) { m ->
+            val code = m.groupValues[1].toIntOrNull(16)
+            if (code != null) code.toChar().toString() else m.value
+        }
+        return s
+    }
+
+    private fun parseTimedTextToJsonArray(rawText: String): JSONArray? {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return null
+
+        // 1) JSON3 format
+        if (trimmed.startsWith("{")) {
+            val out = JSONArray()
+            runCatching {
+                val root = JSONObject(trimmed)
+                val events = root.optJSONArray("events") ?: return@runCatching
+                for (i in 0 until events.length()) {
+                    val ev = events.optJSONObject(i) ?: continue
+                    val segs = ev.optJSONArray("segs") ?: continue
+                    val sb = StringBuilder()
+                    for (j in 0 until segs.length()) {
+                        val seg = segs.optJSONObject(j) ?: continue
+                        sb.append(seg.optString("utf8", ""))
+                    }
+                    val txt = sb.toString().replace(Regex("\\s+"), " ").trim()
+                    if (txt.isEmpty()) continue
+                    val startSec = ev.optLong("tStartMs", 0L) / 1000.0
+                    val durSec = (ev.optLong("dDurationMs", 2000L).coerceAtLeast(100L)) / 1000.0
+                    out.put(JSONObject().put("start", startSec).put("duration", durSec).put("text", txt))
+                }
+            }
+            if (out.length() > 0) return out
+        }
+
+        // 2) XML srv3 (<p t="1234" d="567">...<s>word</s>...</p>)
+        if (trimmed.startsWith("<")) {
+            val out = JSONArray()
+            val pRegex = Regex("<p\\b([^>]*)>([\\s\\S]*?)</p>", RegexOption.IGNORE_CASE)
+            val tAttr = Regex("\\bt=\"(\\d+)\"")
+            val dAttr = Regex("\\bd=\"(\\d+)\"")
+            val tagStrip = Regex("<[^>]+>")
+            val wsCollapse = Regex("\\s+")
+
+            for (m in pRegex.findAll(trimmed)) {
+                val attrs = m.groupValues[1]
+                val tm = tAttr.find(attrs) ?: continue
+                val dm = dAttr.find(attrs)
+                val txt = decodeXmlEntities(tagStrip.replace(m.groupValues[2], " "))
+                    .replace(wsCollapse, " ").trim()
+                if (txt.isEmpty()) continue
+                val startSec = (tm.groupValues[1].toLongOrNull() ?: 0L) / 1000.0
+                val durSec = (dm?.groupValues?.get(1)?.toLongOrNull() ?: 2000L).coerceAtLeast(100L) / 1000.0
+                out.put(JSONObject().put("start", startSec).put("duration", durSec).put("text", txt))
+            }
+            if (out.length() > 0) return out
+
+            // 3) XML srv1 (<text start="1.23" dur="4.56">...</text>)
+            val textRegex = Regex("<text\\b([^>]*)>([\\s\\S]*?)</text>", RegexOption.IGNORE_CASE)
+            val sAttr = Regex("\\bstart=\"([0-9.]+)\"")
+            val durAttr = Regex("\\bdur=\"([0-9.]+)\"")
+            for (m in textRegex.findAll(trimmed)) {
+                val attrs = m.groupValues[1]
+                val sm = sAttr.find(attrs) ?: continue
+                val dm = durAttr.find(attrs)
+                val txt = decodeXmlEntities(tagStrip.replace(m.groupValues[2], " "))
+                    .replace(wsCollapse, " ").trim()
+                if (txt.isEmpty()) continue
+                val startSec = sm.groupValues[1].toDoubleOrNull() ?: 0.0
+                val durSec = (dm?.groupValues?.get(1)?.toDoubleOrNull() ?: 2.0).coerceAtLeast(0.1)
+                out.put(JSONObject().put("start", startSec).put("duration", durSec).put("text", txt))
+            }
+            if (out.length() > 0) return out
+        }
+        return null
+    }
+
+    private fun fetchYouTubeTranscriptOnPhone(vid: String): ClientTranscript? {
+        transcriptCache[vid]?.let { if (it.snippetsJson.startsWith("[")) return it }
+        return runCatching {
+            val cookies = runCatching { CookieManager.getInstance().getCookie("https://m.youtube.com") }.getOrNull()
+
+            // Step 1: Fetch watch HTML directly from the phone's own IP to get INNERTUBE_API_KEY
+            val watchConn = (URL("https://www.youtube.com/watch?v=$vid").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+            }
+            val html = BufferedReader(InputStreamReader(watchConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            watchConn.disconnect()
+
+            val apiKey = Regex("\"INNERTUBE_API_KEY\":\"([^\"]+)\"").find(html)?.groupValues?.get(1) ?: return null
+
+            // Step 2: Call official Innertube player endpoint directly from the phone's own IP
+            val playerBody = JSONObject()
+                .put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject()
+                            .put("clientName", "ANDROID")
+                            .put("clientVersion", "20.10.38")
+                    )
+                )
+                .put("videoId", vid)
+
+            val playerConn = (URL("https://www.youtube.com/youtubei/v1/player?key=$apiKey").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 14)")
+                if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                outputStream.use { it.write(playerBody.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val playerJsonStr = BufferedReader(InputStreamReader(playerConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            playerConn.disconnect()
+
+            val pr = JSONObject(playerJsonStr)
+            val title = pr.optJSONObject("videoDetails")?.optString("title", "") ?: ""
+            val tracks = pr.optJSONObject("captions")
+                ?.optJSONObject("playerCaptionsTracklistRenderer")
+                ?.optJSONArray("captionTracks") ?: return null
+            if (tracks.length() == 0) return null
+
+            // Pick best caption track: en/ru manual -> en/ru auto -> any manual -> first
+            var chosen: JSONObject? = null
+            for (pass in 0..3) {
+                for (i in 0 until tracks.length()) {
+                    val t = tracks.optJSONObject(i) ?: continue
+                    val lc = t.optString("languageCode", "").lowercase()
+                    val isAsr = t.optString("kind", "") == "asr"
+                    val isEnRu = lc == "en" || lc.startsWith("en-") || lc == "ru" || lc.startsWith("ru-")
+                    val match = when (pass) {
+                        0 -> isEnRu && !isAsr
+                        1 -> isEnRu
+                        2 -> !isAsr
+                        else -> true
+                    }
+                    if (match) {
+                        chosen = t
+                        break
+                    }
+                }
+                if (chosen != null) break
+            }
+            val track = chosen ?: return null
+            val baseUrl = track.optString("baseUrl", "").trim()
+            if (baseUrl.isEmpty()) return null
+            val lang = track.optString("languageCode", "")
+
+            // Step 3: Fetch caption track directly from the phone's own IP
+            val capConn = (URL(baseUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                setRequestProperty("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 14)")
+                if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+            }
+            val rawCap = BufferedReader(InputStreamReader(capConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            capConn.disconnect()
+
+            val parsedArr = parseTimedTextToJsonArray(rawCap) ?: return null
+            if (parsedArr.length() == 0) return null
+
+            val result = ClientTranscript(title, lang, parsedArr.toString())
+            transcriptCache[vid] = result
+            result
+        }.getOrNull()
+    }
+
     private fun requestWebViewTranscript(vid: String): ClientTranscript? {
         transcriptCache[vid]?.let { if (it.snippetsJson.startsWith("[")) return it }
         val latch = CountDownLatch(1)
@@ -916,7 +1106,7 @@ class MainActivity : AppCompatActivity() {
                 null
             )
         }
-        runCatching { latch.await(7500L, TimeUnit.MILLISECONDS) }
+        runCatching { latch.await(4500L, TimeUnit.MILLISECONDS) }
         transcriptLatches.remove(vid)
         return transcriptCache[vid]?.takeIf { it.snippetsJson.startsWith("[") }
     }
@@ -925,7 +1115,7 @@ class MainActivity : AppCompatActivity() {
         activeMedia?.let { return it }
         uiHandler.post { updateStatusTexts("⏳ Subtitr...", "⏳ YouTube subtitri olinmoqda...") }
         val body = JSONObject().put("url", "https://www.youtube.com/watch?v=$vid")
-        val clientSub = requestWebViewTranscript(vid)
+        val clientSub = fetchYouTubeTranscriptOnPhone(vid) ?: requestWebViewTranscript(vid)
         if (myGen != sessionGen.get()) return null
         if (clientSub != null) {
             runCatching {
